@@ -437,15 +437,20 @@ public class AndroidGradleTargetsTests : BaseTest
 		string repo = NativeAotBootstrapTestTools.FindRepositoryRoot ();
 		string targets = Path.Combine (repo, "src", "Xamarin.Android.Build.Tasks", "Microsoft.Android.Sdk", "targets", "Microsoft.Android.Sdk.AndroidLibraries.targets");
 		string aar = Path.Combine (directory, "dependency.aar");
+		string unrelatedAar = Path.Combine (directory, "unrelated.aar");
 		string forwardedAar = Path.Combine (directory, "gradle", "dependency.aar");
 		string assembly = Path.Combine (directory, "dependency.dll");
 		Directory.CreateDirectory (Path.GetDirectoryName (forwardedAar) ?? throw new InvalidOperationException ());
 		File.WriteAllBytes (aar, []);
+		File.WriteAllBytes (unrelatedAar, []);
 		File.WriteAllBytes (forwardedAar, []);
 		File.WriteAllBytes (assembly, []);
 		string project = Path.Combine (directory, "test.proj");
 		File.WriteAllText (project, $"""
 			<Project>
+			  <PropertyGroup>
+			    <_XamarinAndroidBuildTasksAssembly>unused.dll</_XamarinAndroidBuildTasksAssembly>
+			  </PropertyGroup>
 			  <ItemGroup>
 			    <_ReferencePath Include="{assembly}" />
 			    <_AndroidGradleProjectReferenceOutputs Include="{forwardedAar}" Condition=" '$(ForwardedAar)' == 'true' " />
@@ -458,8 +463,8 @@ public class AndroidGradleTargetsTests : BaseTest
 			</Project>
 			""");
 		string dotnet = Environment.GetEnvironmentVariable ("DOTNET_HOST_PATH") ?? "dotnet";
-		Run ("false", "1");
-		Run ("true", "0");
+		Run ("false", "2");
+		Run ("true", "1");
 
 		void Run (string forwarded, string expected)
 		{
