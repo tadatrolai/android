@@ -25,7 +25,7 @@ projects.
       <_AarDistinctDirectory Include="@(_AarSearchDirectory->Distinct())" />
       <_AarFromLibraries     Include="%(_AarDistinctDirectory.Identity)*.aar" NuGetPackageId="%(_AarDistinctDirectory.NuGetPackageId)" NuGetPackageVersion="%(_AarDistinctDirectory.NuGetPackageVersion)"/>
       <_AarFromLibraries Remove="@(_AndroidGradleProjectReferenceOutputs)"
-          MatchOnMetadata="Filename;Extension"
+          MatchOnMetadata="FullPath"
           MatchOnMetadataOptions="CaseInsensitive"
           Condition=" '@(_AndroidGradleProjectReferenceOutputs->WithMetadataValue('Extension', '.aar')->Count())' != '0' " />
     </ItemGroup>
