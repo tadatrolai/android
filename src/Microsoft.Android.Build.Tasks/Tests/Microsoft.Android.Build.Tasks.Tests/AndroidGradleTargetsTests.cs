@@ -28,6 +28,8 @@ public class AndroidGradleTargetsTests : BaseTest
 		var (task, _, gradleJar) = CreateConsumptionTask (directory);
 		string existingJar = existingVersion.Length == 0 ? gradleJar : Path.Combine (directory, "existing.jar");
 		File.WriteAllBytes (existingJar, []);
+		string cache = Path.Combine (directory, "gradle.references.json");
+		task.ReferenceCacheFile = cache;
 		var existing = new TaskItem (existingJar);
 		if (existingVersion.Length != 0) {
 			existing.SetMetadata ("JavaArtifact", $"example:dependency:{existingVersion}");
@@ -51,6 +53,9 @@ public class AndroidGradleTargetsTests : BaseTest
 		Assert.AreEqual ("false", library.GetMetadata ("Pack"));
 		Assert.AreEqual ("Existing", library.GetMetadata ("_AndroidGradleDependency"));
 		Assert.AreEqual ($"example:dependency:{(existingVersion.Length == 0 ? "1.0" : existingVersion)}", library.GetMetadata ("_AndroidGradleDependencyArtifact"));
+		using var cacheDocument = JsonDocument.Parse (File.ReadAllText (cache));
+		Assert.AreEqual (existingVersion.Length == 0 ? "1.0" : existingVersion,
+			cacheDocument.RootElement [0].GetProperty ("BindingVersion").GetString ());
 	}
 
 	[TestMethod]
@@ -162,6 +167,40 @@ public class AndroidGradleTargetsTests : BaseTest
 	}
 
 	[TestMethod]
+	[DataRow ("Package")]
+	[DataRow ("Reference")]
+	public void GradlePreservesBindingFromMatchingExternalProvider (string providerType)
+	{
+		string directory = Path.Combine (Root, "temp", $"{TestName}-{providerType}");
+		var (task, _, _) = CreateConsumptionTask (directory);
+		string existingJar = Path.Combine (directory, "existing.jar");
+		File.WriteAllBytes (existingJar, []);
+		var existing = new TaskItem (existingJar);
+		existing.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		existing.SetMetadata ("Bind", "false");
+		existing.SetMetadata ("Pack", "false");
+		task.ExistingAndroidLibraries = [existing];
+		var bindingProvider = new TaskItem (Path.Combine (directory, "binding.dll"));
+		bindingProvider.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		if (providerType == "Package") {
+			task.PackageReferences = [bindingProvider];
+		} else {
+			task.References = [bindingProvider];
+		}
+		string cache = Path.Combine (directory, "gradle.references.json");
+		task.ReferenceCacheFile = cache;
+		var engine = (MockBuildEngine) task.BuildEngine;
+
+		Assert.IsTrue (task.RunTask ());
+		var library = (task.AndroidLibraries ?? []).Single ();
+		Assert.AreEqual ("false", library.GetMetadata ("Bind"));
+		Assert.AreEqual ("1.0", library.GetMetadata ("_AndroidGradleUpstreamBindingVersion"));
+		Assert.AreEqual ("XAGRDL1004", engine.Warnings.Single ().Code);
+		using var cacheDocument = JsonDocument.Parse (File.ReadAllText (cache));
+		Assert.AreEqual ("1.0", cacheDocument.RootElement [0].GetProperty ("BindingVersion").GetString ());
+	}
+
+	[TestMethod]
 	public void GradleReferenceCachePreservesAllCoordinatesForSharedPayload ()
 	{
 		string directory = Path.Combine (Root, "temp", TestName);
@@ -172,6 +211,7 @@ public class AndroidGradleTargetsTests : BaseTest
 			outputs = new [] {
 				new { path = jar, kind = "jar", origin = "dependency", bind = true, javaArtifact = "example:first:1.0" },
 				new { path = jar, kind = "jar", origin = "dependency", bind = true, javaArtifact = "example:second:2.0" },
+				new { path = jar, kind = "jar", origin = "dependency", bind = true, javaArtifact = "example:third:3.0" },
 			},
 		}));
 		string cache = Path.Combine (directory, "gradle.references.json");
@@ -179,13 +219,17 @@ public class AndroidGradleTargetsTests : BaseTest
 
 		Assert.IsTrue (task.RunTask ());
 		Assert.HasCount (1, task.AndroidLibraries ?? []);
+		Assert.AreEqual ("example:first:1.0,example:second:2.0,example:third:3.0",
+			(task.AndroidLibraries ?? []).Single ().GetMetadata ("_AndroidGradleDependencyArtifacts"));
 		using var document = JsonDocument.Parse (File.ReadAllText (cache));
 		var outputs = document.RootElement.EnumerateArray ().ToArray ();
-		Assert.HasCount (2, outputs);
+		Assert.HasCount (3, outputs);
 		Assert.AreEqual ("example:first:1.0", outputs [0].GetProperty ("Artifact").GetString ());
 		Assert.AreEqual ("example:second:2.0", outputs [1].GetProperty ("Artifact").GetString ());
+		Assert.AreEqual ("example:third:3.0", outputs [2].GetProperty ("Artifact").GetString ());
 		Assert.AreEqual (jar, outputs [0].GetProperty ("Path").GetString ());
 		Assert.AreEqual (jar, outputs [1].GetProperty ("Path").GetString ());
+		Assert.AreEqual (jar, outputs [2].GetProperty ("Path").GetString ());
 	}
 
 	[TestMethod]
@@ -202,6 +246,35 @@ public class AndroidGradleTargetsTests : BaseTest
 		Assert.IsTrue (File.Exists (cache));
 		Assert.AreEqual ("[]", File.ReadAllText (cache));
 		Assert.IsEmpty (task.ReferenceOutputs ?? []);
+	}
+
+	[TestMethod]
+	public void GradleTargetWritesEmptyReferenceCacheWhenNoProjectsExist ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName, Guid.NewGuid ().ToString ("N"));
+		string repo = NativeAotBootstrapTestTools.FindRepositoryRoot ();
+		string targets = Path.Combine (repo, "src", "Xamarin.Android.Build.Tasks", "MSBuild", "Xamarin", "Android", "Microsoft.Android.Sdk.Bindings.Gradle.targets");
+		string cache = Path.Combine (directory, "obj", "gradle", "gradle.references.json");
+		Directory.CreateDirectory (Path.GetDirectoryName (cache) ?? throw new InvalidOperationException ());
+		string project = Path.Combine (directory, "test.proj");
+		File.WriteAllText (project, $"""
+			<Project>
+			  <PropertyGroup>
+			    <IntermediateOutputPath>$(MSBuildProjectDirectory)\obj\</IntermediateOutputPath>
+			    <_AndroidGradleResolveDependencies>true</_AndroidGradleResolveDependencies>
+			  </PropertyGroup>
+			  <UsingTask TaskName="ResolveAndroidGradleOutputs" AssemblyFile="{typeof (ResolveAndroidGradleOutputs).Assembly.Location}" />
+			  <Import Project="{targets}" />
+			  <Target Name="_CalculateAndroidGradleProjectOutputPath" />
+			  <Target Name="CheckReferenceCache" DependsOnTargets="_ResolveAndroidGradleOutputs">
+			    <Error Condition="!Exists('$(_AndroidGradleReferenceCacheFile)')" Text="The empty Gradle reference cache must be written." />
+			  </Target>
+			</Project>
+			""");
+		string dotnet = Environment.GetEnvironmentVariable ("DOTNET_HOST_PATH") ?? "dotnet";
+		var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, "-t:CheckReferenceCache", "-nr:false"]);
+		Assert.AreEqual (0, result.ExitCode, result.Output + result.Error);
+		Assert.AreEqual ("[]", File.ReadAllText (cache));
 	}
 
 	[TestMethod]

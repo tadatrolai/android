@@ -197,8 +197,14 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				}
 			}
 			if (provider is not null) {
-				if (bind && provider.HasBinding) {
-					Log.LogCodedWarning ("XAGRDL1004", Properties.Resources.XAGRDL1004, dependency.Artifact.VersionedArtifactString, provider.Name, provider.Artifact.Version);
+				if (provider.HasBinding) {
+					if (bind) {
+						Log.LogCodedWarning ("XAGRDL1004", Properties.Resources.XAGRDL1004, dependency.Artifact.VersionedArtifactString, provider.Name, provider.Artifact.Version);
+					}
+					bind = false;
+					if (upstreamVersion.Length == 0 && (existing is null || !IsTrue (existing, "Bind"))) {
+						upstreamVersion = provider.Artifact.Version;
+					}
 				}
 				if (existing is null && (!provider.ProjectReference || !dependency.Reference)) {
 					continue;
@@ -222,6 +228,8 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 					replacement.SetMetadata ("Bind", "false");
 				}
 				replacement.SetMetadata ("_AndroidGradleDependency", "Existing");
+				AddMetadataValue (replacement, "_AndroidGradleDependencyArtifacts", replacement.GetMetadata ("_AndroidGradleDependencyArtifact"));
+				AddMetadataValue (replacement, "_AndroidGradleDependencyArtifacts", artifact.VersionedArtifactString);
 				replacement.SetMetadata ("_AndroidGradleDependencyArtifact", artifact.VersionedArtifactString);
 				replacement.SetMetadata ("_AndroidGradleUpstreamBindingVersion", upstreamVersion);
 				AddReferenceOutput (replacement, identity, artifact, bind, upstreamVersion, referenceOutputs);
@@ -238,6 +246,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 			item.SetMetadata ("VerifyDependencies", "false");
 			item.SetMetadata ("_AndroidGradleDependency", dependency.Reference ? "ProjectReference" : "true");
 			item.SetMetadata ("_AndroidGradleDependencyArtifact", artifact.VersionedArtifactString);
+			item.SetMetadata ("_AndroidGradleDependencyArtifacts", artifact.VersionedArtifactString);
 			item.SetMetadata ("_AndroidGradleUpstreamBindingVersion", upstreamVersion);
 			paths.Add (path, item);
 			libraries.Add (item);
@@ -251,7 +260,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 		if (!string.Equals (library.GetMetadata ("Pack"), "false", StringComparison.OrdinalIgnoreCase)) {
 			return;
 		}
-		string bindingVersion = bind ? artifact.Version : upstreamVersion;
+		string bindingVersion = IsTrue (library, "Bind") ? artifact.Version : upstreamVersion;
 		referenceOutputs [identity] = new (CanonicalPath (library.ItemSpec), artifact.VersionedArtifactString, bindingVersion);
 	}
 
@@ -304,8 +313,11 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 			bool previousHasLibrary = previous.Library is not null;
 			bool preferCandidate = candidateHasLibrary && !previousHasLibrary ||
 				candidateHasLibrary == previousHasLibrary && candidate.HasBinding && !previous.HasBinding;
-			if (comparison > 0 || (comparison == 0 && preferCandidate)) {
+			if (comparison > 0) {
 				existing [identity] = candidate;
+			} else if (comparison == 0) {
+				var selected = preferCandidate ? candidate : previous;
+				existing [identity] = selected with { HasBinding = candidate.HasBinding || previous.HasBinding };
 			}
 		}
 	}
@@ -323,6 +335,17 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 	internal static string GetArtifactIdentity (string module, string? classifier) => string.IsNullOrEmpty (classifier) ? module : $"{module}:{classifier}";
 	internal static int CompareVersions (Artifact left, Artifact right) => MavenVersion.Parse (left.Version).CompareTo (MavenVersion.Parse (right.Version));
 	static bool IsTrue (ITaskItem item, string metadata) => string.Equals (item.GetMetadata (metadata), "true", StringComparison.OrdinalIgnoreCase);
+	static void AddMetadataValue (ITaskItem item, string metadata, string value)
+	{
+		if (value.Length == 0) {
+			return;
+		}
+		string current = item.GetMetadata (metadata);
+		if (current.Split (',', StringSplitOptions.RemoveEmptyEntries).Contains (value, StringComparer.Ordinal)) {
+			return;
+		}
+		item.SetMetadata (metadata, current.Length == 0 ? value : $"{current},{value}");
+	}
 	string CanonicalPath (string path) => TaskEnvironment.GetAbsolutePath (path).GetCanonicalForm ().Value;
 
 	record DependencyOutput (string Path, Artifact Artifact, bool Bind, bool Reference = false);

@@ -340,6 +340,29 @@ public class JavaDependencyVerificationTests
 	}
 
 	[TestMethod]
+	public void MultipleGradleCoordinatesOnOnePayloadSatisfyPomDependencies ()
+	{
+		using var pom = new PomBuilder ("example", "consumer", "1.0")
+			.WithDependency ("example", "first", "1.0")
+			.WithDependency ("example", "middle", "1.0")
+			.WithDependency ("example", "last", "1.0")
+			.BuildTemporary ();
+		var consumer = CreateAndroidLibraryTaskItem ("consumer.jar", pom.FilePath);
+		var payload = new TaskItem ("shared.jar");
+		payload.SetMetadata ("_AndroidGradleDependencyArtifact", "example:last:1.0");
+		payload.SetMetadata ("_AndroidGradleDependencyArtifacts", "example:first:1.0,example:middle:1.0,example:last:1.0");
+		var engine = new MockBuildEngine (Console.Out, []);
+		var task = new JavaDependencyVerification {
+			BuildEngine = engine,
+			AndroidLibraries = [consumer],
+			GradleDependencies = [payload],
+		};
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.IsEmpty (engine.Errors);
+	}
+
+	[TestMethod]
 	public void DependencyWithoutVersionFulfilled ()
 	{
 		// The dependency is fulfilled but the version isn't checked

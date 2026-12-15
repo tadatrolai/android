@@ -240,11 +240,19 @@ class DependencyResolver
 	public void AddGradleDependencies (ITaskItem []? tasks)
 	{
 		foreach (var item in tasks.OrEmpty ()) {
-			string coordinate = item.GetMetadata ("_AndroidGradleDependencyArtifact");
-			if (Artifact.TryParse (coordinate, allowClassifier: true, out var artifact)) {
+			string coordinates = item.GetMetadata ("_AndroidGradleDependencyArtifacts");
+			if (coordinates.Length == 0) {
+				coordinates = item.GetMetadata ("_AndroidGradleDependencyArtifact");
+			}
+			if (coordinates.Length == 0) {
+				log.LogCodedError ("XA4249", Properties.Resources.XA4249, coordinates);
+				continue;
+			}
+			if (!MavenExtensions.TryParseArtifacts (coordinates, log, out var parsed)) {
+				continue;
+			}
+			foreach (var artifact in parsed) {
 				gradleArtifacts.TryAdd (ResolveAndroidGradleOutputs.GetArtifactIdentity (artifact), artifact);
-			} else {
-				log.LogCodedError ("XA4249", Properties.Resources.XA4249, coordinate);
 			}
 		}
 	}

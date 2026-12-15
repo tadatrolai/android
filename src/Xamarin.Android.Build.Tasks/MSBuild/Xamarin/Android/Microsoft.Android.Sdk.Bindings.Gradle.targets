@@ -262,7 +262,7 @@ in the project directory is an AndroidGradleProject by default.
         TargetFramework="$(TargetFramework)"
         RuntimeIdentifier="$(RuntimeIdentifier)"
         ReferenceCacheFile="$(_AndroidGradleReferenceCacheFile)"
-        Condition=" '@(AndroidGradleProject->Count())' != '0' Or '@(_AndroidGradleProjectReferenceOutputs->Count())' != '0' Or Exists('$(_AndroidGradleReferenceCacheFile)') ">
+        Condition=" '@(AndroidGradleProject->Count())' != '0' Or '@(_AndroidGradleProjectReferenceOutputs->Count())' != '0' Or Exists('$(_AndroidGradleReferenceCacheFile)') Or '$(_AndroidGradleReferenceCacheFile)' != '' ">
       <Output TaskParameter="AndroidLibraries" ItemName="_AndroidGradleProjectLibraryOutputs" />
       <Output TaskParameter="ReplacedAndroidLibraries" ItemName="_AndroidGradleReplacedLibraries" />
       <Output TaskParameter="AppOutputs" ItemName="_AndroidGradleProjectAppOutputs" />
@@ -278,7 +278,7 @@ in the project directory is an AndroidGradleProject by default.
     </ItemGroup>
     <!-- Track selected paths and metadata too: a removed or older Java input does not make timestamp checks fail. -->
     <WriteLinesToFile File="$(_AndroidGradleResultsListFile)"
-        Lines="# Gradle results files;@(_AndroidGradleResultsFile);@(_AndroidGradleProjectLibraryOutputs->'%(Identity)|%(Bind)|%(Pack)|%(_AndroidGradleDependencyArtifact)|%(_AndroidGradleUpstreamBindingVersion)')"
+        Lines="# Gradle results files;@(_AndroidGradleResultsFile);@(_AndroidGradleProjectLibraryOutputs->'%(Identity)|%(Bind)|%(Pack)|%(_AndroidGradleDependencyArtifact)|%(_AndroidGradleDependencyArtifacts)|%(_AndroidGradleUpstreamBindingVersion)')"
         Overwrite="true" WriteOnlyWhenDifferent="true"
         Condition=" '$(DesignTimeBuild)' != 'true' And '$(NoBuild)' != 'true' And ('@(_AndroidGradleResultsFile->Count())' != '0' Or '@(_AndroidGradleProjectLibraryOutputs->Count())' != '0' Or Exists('$(_AndroidGradleResultsListFile)')) " />
     <ItemGroup>
