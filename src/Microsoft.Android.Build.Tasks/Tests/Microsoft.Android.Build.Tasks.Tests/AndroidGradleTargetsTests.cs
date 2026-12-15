@@ -101,6 +101,146 @@ public class AndroidGradleTargetsTests : BaseTest
 	}
 
 	[TestMethod]
+	public void GradleKeepsPayloadWhenProjectReferenceSuppliesItsBinding ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		task.Projects = [];
+		string referenceJar = Path.Combine (directory, "reference.jar");
+		File.WriteAllBytes (referenceJar, []);
+		var projectReference = new TaskItem (Path.Combine (directory, "bindings.dll"));
+		projectReference.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		task.ProjectReferences = [projectReference];
+		var reference = new TaskItem (referenceJar);
+		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
+		reference.SetMetadata ("_AndroidGradleUpstreamBindingVersion", "1.0");
+		task.ProjectReferenceLibraries = [reference];
+
+		Assert.IsTrue (task.RunTask ());
+		var library = (task.AndroidLibraries ?? []).Single ();
+		Assert.AreEqual (referenceJar, library.ItemSpec);
+		Assert.AreEqual ("false", library.GetMetadata ("Bind"));
+		Assert.AreEqual ("false", library.GetMetadata ("Pack"));
+		Assert.AreEqual ("ProjectReference", library.GetMetadata ("_AndroidGradleDependency"));
+	}
+
+	[TestMethod]
+	public void GradleDoesNotForwardLocalPayloadAlreadyProvidedByProjectReference ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		var projectReference = new TaskItem (Path.Combine (directory, "bindings.dll"));
+		projectReference.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		task.ProjectReferences = [projectReference];
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.IsEmpty (task.AndroidLibraries ?? []);
+	}
+
+	[TestMethod]
+	public void GradleClearsBindWhenReusingPayloadWithUpstreamBinding ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		string existingJar = Path.Combine (directory, "existing.jar");
+		File.WriteAllBytes (existingJar, []);
+		var existing = new TaskItem (existingJar);
+		existing.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		existing.SetMetadata ("Bind", "true");
+		existing.SetMetadata ("Pack", "false");
+		task.ExistingAndroidLibraries = [existing];
+		var projectReference = new TaskItem (Path.Combine (directory, "bindings.dll"));
+		projectReference.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		task.ProjectReferences = [projectReference];
+		var reference = new TaskItem (Path.Combine (directory, "reference.jar"));
+		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
+		reference.SetMetadata ("_AndroidGradleUpstreamBindingVersion", "1.0");
+		task.ProjectReferenceLibraries = [reference];
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.AreEqual ("false", (task.AndroidLibraries ?? []).Single ().GetMetadata ("Bind"));
+	}
+
+	[TestMethod]
+	public void GradleReferenceCachePreservesAllCoordinatesForSharedPayload ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, jar) = CreateConsumptionTask (directory);
+		string manifest = Path.Combine (directory, ResolveAndroidGradleOutputs.DependenciesFileName);
+		File.WriteAllText (manifest, JsonSerializer.Serialize (new {
+			schemaVersion = 1,
+			outputs = new [] {
+				new { path = jar, kind = "jar", origin = "dependency", bind = true, javaArtifact = "example:first:1.0" },
+				new { path = jar, kind = "jar", origin = "dependency", bind = true, javaArtifact = "example:second:2.0" },
+			},
+		}));
+		string cache = Path.Combine (directory, "gradle.references.json");
+		task.ReferenceCacheFile = cache;
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.HasCount (1, task.AndroidLibraries ?? []);
+		using var document = JsonDocument.Parse (File.ReadAllText (cache));
+		var outputs = document.RootElement.EnumerateArray ().ToArray ();
+		Assert.HasCount (2, outputs);
+		Assert.AreEqual ("example:first:1.0", outputs [0].GetProperty ("Artifact").GetString ());
+		Assert.AreEqual ("example:second:2.0", outputs [1].GetProperty ("Artifact").GetString ());
+		Assert.AreEqual (jar, outputs [0].GetProperty ("Path").GetString ());
+		Assert.AreEqual (jar, outputs [1].GetProperty ("Path").GetString ());
+	}
+
+	[TestMethod]
+	public void GradleWritesAnEmptyReferenceCacheWhenThereAreNoDependencies ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		File.WriteAllText (Path.Combine (directory, ResolveAndroidGradleOutputs.DependenciesFileName),
+			"""{"schemaVersion":1,"outputs":[]}""");
+		string cache = Path.Combine (directory, "gradle.references.json");
+		task.ReferenceCacheFile = cache;
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.IsTrue (File.Exists (cache));
+		Assert.AreEqual ("[]", File.ReadAllText (cache));
+		Assert.IsEmpty (task.ReferenceOutputs ?? []);
+	}
+
+	[TestMethod]
+	[DataRow (false)]
+	[DataRow (true)]
+	public void GradleReferenceCacheHandlesNullPaths (bool designTimeBuild)
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		string cache = Path.Combine (directory, "gradle.references.json");
+		File.WriteAllText (cache, """[{"Path":null,"Artifact":"example:dependency:1.0","BindingVersion":""}]""");
+		task.ReferenceCacheFile = cache;
+		task.ReadReferenceCache = true;
+		task.DesignTimeBuild = designTimeBuild;
+		var engine = (MockBuildEngine) task.BuildEngine;
+
+		Assert.AreEqual (designTimeBuild, task.RunTask ());
+		if (designTimeBuild) {
+			Assert.IsEmpty (engine.Errors);
+		} else {
+			Assert.AreEqual ("XAGRDL1002", engine.Errors.Single ().Code);
+		}
+	}
+
+	[TestMethod]
+	public void GradleNoBuildRequiresValidLocalResults ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		File.Delete (Path.Combine (directory, ResolveAndroidGradleOutputs.ResultsFileName));
+		task.ValidateOnly = true;
+		task.RequireValidResults = true;
+		var engine = (MockBuildEngine) task.BuildEngine;
+
+		Assert.IsFalse (task.RunTask ());
+		Assert.AreEqual ("XAGRDL1002", engine.Errors.Single ().Code);
+	}
+
+	[TestMethod]
 	public void GradleReferenceBuildReadsPrebuiltAarWithoutRunningDependencyBuild ()
 	{
 		string directory = Path.Combine (Root, "temp", TestName, Guid.NewGuid ().ToString ("N"));
@@ -118,7 +258,13 @@ public class AndroidGradleTargetsTests : BaseTest
 		Directory.CreateDirectory (Path.Combine (directory, "app"));
 		string app = Path.Combine (directory, "app", "app.csproj");
 		string forwarded = Path.Combine (directory, "forwarded.txt");
-		string invoked = Path.Combine (directory, "library-built.txt");
+		string invoked = Path.Combine (directory, "gradle-invoked.txt");
+		string libraryMavenRestored = Path.Combine (directory, "library-maven-restored.txt");
+		string consumerMavenRestored = Path.Combine (directory, "consumer-maven-restored.txt");
+		string buildOrder = Path.Combine (directory, "build-order.txt");
+		string mavenAar = Path.Combine (directory, "consumer-maven.aar");
+		string appGradleResults = Path.Combine (directory, "app", ResolveAndroidGradleOutputs.ResultsFileName);
+		File.WriteAllBytes (mavenAar, []);
 		string properties = """
 			<TargetFramework>net12.0</TargetFramework>
 			<SkipResolvePackageAssets>true</SkipResolvePackageAssets>
@@ -141,6 +287,13 @@ public class AndroidGradleTargetsTests : BaseTest
 			    <AndroidLibrary Include="{aar}" Pack="false" Bind="false" />
 			  </ItemGroup>
 			  {imports}
+			  <Target Name="_RecordBeforeBuild" BeforeTargets="BeforeBuild">
+			    <WriteLinesToFile File="{buildOrder}" Lines="BeforeBuild" Overwrite="false" />
+			  </Target>
+			  <Target Name="_RecordPreBuildEvent" BeforeTargets="PreBuildEvent">
+			    <WriteLinesToFile File="{buildOrder}" Lines="PreBuildEvent" Overwrite="false" />
+			  </Target>
+			  <Target Name="_TestGradleBuild" BeforeTargets="CoreCompile" DependsOnTargets="_BuildAndroidGradleProjects" />
 			  <Target Name="_CalculateAndroidGradleProjectOutputPath">
 			    <ItemGroup>
 			      <AndroidGradleProject>
@@ -151,25 +304,35 @@ public class AndroidGradleTargetsTests : BaseTest
 			  </Target>
 			  <Target Name="_RunAndroidGradleProjects">
 			    <WriteLinesToFile File="{invoked}" Lines="ran" />
+			    <WriteLinesToFile File="{buildOrder}" Lines="Gradle" Overwrite="false" />
 			  </Target>
 			  <Target Name="_AndroidRestoreMavenLibrariesForGradle">
-			    <WriteLinesToFile File="{invoked}" Lines="restored" />
+			    <WriteLinesToFile File="{libraryMavenRestored}" Lines="restored" />
 			  </Target>
 			  <Target Name="CheckAarCopy" DependsOnTargets="_BuildAndroidGradleProjects;_CategorizeAndroidLibraries">
-			    <Error Condition=" '@(None->WithMetadataValue('CopyToOutputDirectory', 'PreserveNewest')->Count())' != '0' "
-			        Text="The reused Gradle AAR must not be copied next to the library." />
+			    <Error Condition=" '@(None->WithMetadataValue('CopyToOutputDirectory', 'PreserveNewest')->Count())' == '0' "
+			        Text="The Gradle AAR must be copied next to the library for binary references." />
 			  </Target>
 			</Project>
 			""");
+		File.WriteAllText (appGradleResults, """{"schemaVersion":1,"outputs":[]}""");
 		File.WriteAllText (app, $"""
 			<Project Sdk="Microsoft.NET.Sdk">
 			  <PropertyGroup>{properties}</PropertyGroup>
 			  <ItemGroup>
-			    <ProjectReference Include="../library.csproj" ReferenceOutputAssembly="$(ReferenceOutputAssembly)" />
+			    <ProjectReference Include="../library.csproj" ReferenceOutputAssembly="$(ReferenceOutputAssembly)" BuildReference="$(BuildReference)" JavaArtifact="example:dependency:1.0" />
+			    <AndroidMavenLibrary Include="example:dependency:1.0" Condition=" '$(OmitMavenProvider)' != 'true' " />
 			    <AndroidGradleProject Include="build.gradle.kts" OutputPath="$(MSBuildProjectDirectory)" Condition=" '$(NoBuild)' == 'true' " />
 			  </ItemGroup>
 			  {imports}
 			  <Target Name="_CalculateAndroidGradleProjectOutputPath" />
+			  <Target Name="_MavenRestore">
+			    <ItemGroup>
+			      <AndroidLibrary Include="{mavenAar}" JavaArtifact="example:dependency:1.0" Pack="false" Bind="false"
+			          Condition=" '$(OmitMavenProvider)' != 'true' " />
+			    </ItemGroup>
+			    <WriteLinesToFile File="{consumerMavenRestored}" Lines="restored" />
+			  </Target>
 			  <Target Name="CollectGradlePayload" DependsOnTargets="_BuildAndroidGradleProjects">
 			    <WriteLinesToFile File="{forwarded}" Lines="@(AndroidLibrary->'%(Identity)|%(Bind)')" Overwrite="true" />
 			  </Target>
@@ -178,26 +341,130 @@ public class AndroidGradleTargetsTests : BaseTest
 		string dotnet = Environment.GetEnvironmentVariable ("DOTNET_HOST_PATH") ?? "dotnet";
 		Run (library, "CheckAarCopy");
 		File.Delete (invoked);
+		File.Delete (buildOrder);
+		File.Delete (libraryMavenRestored);
+		File.Delete (consumerMavenRestored);
 		Run (app, "CollectGradlePayload", "-p:NoBuild=true;ReferenceOutputAssembly=true");
-		Assert.AreEqual ($"{aar}|false", File.ReadAllText (forwarded).Trim ());
+		Assert.AreEqual ($"{mavenAar}|false", File.ReadAllText (forwarded).Trim ());
 		Assert.IsFalse (File.Exists (invoked));
+		Assert.IsFalse (File.Exists (libraryMavenRestored));
+		Assert.IsTrue (File.Exists (consumerMavenRestored), "The consumer's own Maven inputs must be restored before dependency selection.");
 		string appObj = Path.Combine (directory, "app", "obj");
 		Assert.IsFalse (Directory.Exists (appObj) && Directory.EnumerateFiles (appObj, "gradle.*", SearchOption.AllDirectories).Any (),
 			"NoBuild must not write new Gradle results in the consuming project.");
-		Run (app, "CollectGradlePayload", "-p:BuildProjectReferences=false;ReferenceOutputAssembly=true");
+		Run (app, "CollectGradlePayload", "-p:BuildReference=false;ReferenceOutputAssembly=true;OmitMavenProvider=true");
+		Assert.AreEqual ($"{aar}|false", File.ReadAllText (forwarded).Trim ());
+		Assert.IsFalse (File.Exists (invoked), "BuildReference=false must use the saved reference outputs.");
+		Run (app, "CollectGradlePayload", "-p:BuildProjectReferences=false;ReferenceOutputAssembly=true;OmitMavenProvider=true");
 		Assert.AreEqual ($"{aar}|false", File.ReadAllText (forwarded).Trim ());
 		Assert.IsFalse (File.Exists (invoked));
 		Run (app, "CollectGradlePayload", "-p:ReferenceOutputAssembly=false");
-		Assert.IsEmpty (File.ReadAllText (forwarded).Trim ());
+		Assert.AreEqual ($"{mavenAar}|false", File.ReadAllText (forwarded).Trim ());
 		Assert.IsFalse (File.Exists (invoked));
+		File.Delete (appGradleResults);
+		Assert.Contains ("XAGRDL1002", RunExpectFailure (app, "CollectGradlePayload", "-p:NoBuild=true;ReferenceOutputAssembly=false"));
+		File.WriteAllText (appGradleResults, """{"schemaVersion":1,"outputs":[]}""");
+		string appDirectory = Path.Combine (directory, "app") + Path.DirectorySeparatorChar;
+		string referenceCache = Directory.EnumerateFiles (directory, "gradle.references.json", SearchOption.AllDirectories)
+			.Single (path => !path.StartsWith (appDirectory, StringComparison.OrdinalIgnoreCase));
+		File.Delete (referenceCache);
+		Assert.Contains ("XAGRDL1002", RunExpectFailure (app, "CollectGradlePayload", "-p:NoBuild=true;ReferenceOutputAssembly=true"));
+		Restore (app);
+		Restore (library);
 		Run (app, "CollectGradlePayload", "-p:ReferenceOutputAssembly=true");
-		Assert.AreEqual ($"{aar}|false", File.ReadAllText (forwarded).Trim ());
+		Assert.AreEqual ($"{mavenAar}|false", File.ReadAllText (forwarded).Trim ());
 		Assert.IsTrue (File.Exists (invoked));
+		Assert.AreSequenceEqual (new [] { "BeforeBuild", "PreBuildEvent", "Gradle" }, File.ReadAllLines (buildOrder),
+			"Referenced Gradle outputs must be resolved only after the referenced project's build hooks run.");
 
 		void Run (string project, string target, params string [] properties)
 		{
 			var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, $"-t:{target}", "-nr:false",
 				"-m", "-mt", "-warnaserror:MSB4286,MSB4287,MSB4288", .. properties]);
+			Assert.AreEqual (0, result.ExitCode, result.Output + result.Error);
+		}
+
+		void Restore (string project)
+		{
+			var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, "-t:Restore", "-nr:false",
+				$"-p:RestoreConfigFile={Path.Combine (repo, "NuGet.config")}"]);
+			Assert.AreEqual (0, result.ExitCode, result.Output + result.Error);
+		}
+
+		string RunExpectFailure (string project, string target, params string [] properties)
+		{
+			var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, $"-t:{target}", "-nr:false",
+				"-m", "-mt", "-warnaserror:MSB4286,MSB4287,MSB4288", .. properties]);
+			Assert.AreNotEqual (0, result.ExitCode, result.Output + result.Error);
+			return result.Output + result.Error;
+		}
+	}
+
+	[TestMethod]
+	public void GradleCleanWithoutLocalProjectsPreservesRootFiles ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName, Guid.NewGuid ().ToString ("N"));
+		Directory.CreateDirectory (directory);
+		string repo = NativeAotBootstrapTestTools.FindRepositoryRoot ();
+		string targets = Path.Combine (repo, "src", "Xamarin.Android.Build.Tasks", "MSBuild", "Xamarin", "Android", "Microsoft.Android.Sdk.Bindings.Gradle.targets");
+		string rootInputList = Path.Combine (directory, "gradle.inputs.files");
+		string referenceCache = Path.Combine (directory, "obj", "gradle", "gradle.references.json");
+		Directory.CreateDirectory (Path.GetDirectoryName (referenceCache) ?? throw new InvalidOperationException ());
+		File.WriteAllText (rootInputList, "user-owned root file");
+		File.WriteAllText (referenceCache, "[]");
+		string project = Path.Combine (directory, "test.proj");
+		File.WriteAllText (project, $"""
+			<Project>
+			  <PropertyGroup>
+			    <IntermediateOutputPath>$(MSBuildProjectDirectory)\obj\</IntermediateOutputPath>
+			  </PropertyGroup>
+			  <Import Project="{targets}" />
+			  <Target Name="CheckClean" DependsOnTargets="_CleanAndroidGradleProjects" />
+			</Project>
+			""");
+		string dotnet = Environment.GetEnvironmentVariable ("DOTNET_HOST_PATH") ?? "dotnet";
+		var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, "-t:CheckClean", "-nr:false"]);
+		Assert.AreEqual (0, result.ExitCode, result.Output + result.Error);
+		Assert.IsTrue (File.Exists (rootInputList), "Clean must not delete an input-list file from the project root.");
+		Assert.IsFalse (File.Exists (referenceCache), "Clean must still remove the SDK-owned reference cache.");
+	}
+
+	[TestMethod]
+	public void ResolveAarsKeepsBinaryReferencesAndDeduplicatesForwardedAars ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName, Guid.NewGuid ().ToString ("N"));
+		Directory.CreateDirectory (directory);
+		string repo = NativeAotBootstrapTestTools.FindRepositoryRoot ();
+		string targets = Path.Combine (repo, "src", "Xamarin.Android.Build.Tasks", "Microsoft.Android.Sdk", "targets", "Microsoft.Android.Sdk.AndroidLibraries.targets");
+		string aar = Path.Combine (directory, "dependency.aar");
+		string forwardedAar = Path.Combine (directory, "gradle", "dependency.aar");
+		string assembly = Path.Combine (directory, "dependency.dll");
+		Directory.CreateDirectory (Path.GetDirectoryName (forwardedAar) ?? throw new InvalidOperationException ());
+		File.WriteAllBytes (aar, []);
+		File.WriteAllBytes (forwardedAar, []);
+		File.WriteAllBytes (assembly, []);
+		string project = Path.Combine (directory, "test.proj");
+		File.WriteAllText (project, $"""
+			<Project>
+			  <ItemGroup>
+			    <_ReferencePath Include="{assembly}" />
+			    <_AndroidGradleProjectReferenceOutputs Include="{forwardedAar}" Condition=" '$(ForwardedAar)' == 'true' " />
+			  </ItemGroup>
+			  <Import Project="{targets}" />
+			  <Target Name="CheckAarDiscovery" DependsOnTargets="_ResolveAars">
+			    <Error Condition=" '@(AndroidAarLibrary->Count())' != '$(ExpectedAarCount)' "
+			        Text="Expected $(ExpectedAarCount) adjacent AARs, found @(AndroidAarLibrary->Count())." />
+			  </Target>
+			</Project>
+			""");
+		string dotnet = Environment.GetEnvironmentVariable ("DOTNET_HOST_PATH") ?? "dotnet";
+		Run ("false", "1");
+		Run ("true", "0");
+
+		void Run (string forwarded, string expected)
+		{
+			var result = NativeAotBootstrapTestTools.Run (dotnet, ["msbuild", project, "-t:CheckAarDiscovery", "-nr:false",
+				$"-p:ForwardedAar={forwarded}", $"-p:ExpectedAarCount={expected}"]);
 			Assert.AreEqual (0, result.ExitCode, result.Output + result.Error);
 		}
 	}
