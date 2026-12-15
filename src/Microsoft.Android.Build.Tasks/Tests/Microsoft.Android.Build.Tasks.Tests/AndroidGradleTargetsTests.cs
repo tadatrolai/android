@@ -119,6 +119,7 @@ public class AndroidGradleTargetsTests : BaseTest
 		var reference = new TaskItem (referenceJar);
 		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
 		reference.SetMetadata ("_AndroidGradleUpstreamBindingVersion", "1.0");
+		reference.SetMetadata ("MSBuildSourceProjectFile", projectReference.ItemSpec);
 		task.ProjectReferenceLibraries = [reference];
 
 		Assert.IsTrue (task.RunTask ());
@@ -139,10 +140,11 @@ public class AndroidGradleTargetsTests : BaseTest
 		File.WriteAllBytes (referenceJar, []);
 		var reference = new TaskItem (referenceJar);
 		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
-		task.ProjectReferenceLibraries = [reference];
 		var projectReference = new TaskItem (Path.Combine (directory, "bindings.dll"));
 		projectReference.SetMetadata ("JavaArtifact", "example:dependency:2.0");
 		task.ProjectReferences = [projectReference];
+		reference.SetMetadata ("MSBuildSourceProjectFile", projectReference.ItemSpec);
+		task.ProjectReferenceLibraries = [reference];
 		string cache = Path.Combine (directory, "gradle.references.json");
 		task.ReferenceCacheFile = cache;
 
@@ -154,6 +156,30 @@ public class AndroidGradleTargetsTests : BaseTest
 		using var cacheDocument = JsonDocument.Parse (File.ReadAllText (cache));
 		Assert.AreEqual ("example:dependency:1.0", cacheDocument.RootElement [0].GetProperty ("Artifact").GetString ());
 		Assert.AreEqual ("2.0", cacheDocument.RootElement [0].GetProperty ("BindingVersion").GetString ());
+	}
+
+	[TestMethod]
+	public void GradleDoesNotKeepProjectReferencePayloadWhenAnotherProjectOwnsBinding ()
+	{
+		string directory = Path.Combine (Root, "temp", TestName);
+		var (task, _, _) = CreateConsumptionTask (directory);
+		task.Projects = [];
+		string referenceJar = Path.Combine (directory, "reference.jar");
+		File.WriteAllBytes (referenceJar, []);
+		var reference = new TaskItem (referenceJar);
+		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
+		reference.SetMetadata ("MSBuildSourceProjectFile", Path.Combine (directory, "project-b.csproj"));
+		task.ProjectReferenceLibraries = [reference];
+		var existing = new TaskItem (referenceJar);
+		existing.SetMetadata ("Bind", "false");
+		existing.SetMetadata ("Pack", "false");
+		task.ExistingAndroidLibraries = [existing];
+		var projectA = new TaskItem (Path.Combine (directory, "project-a.csproj"));
+		projectA.SetMetadata ("JavaArtifact", "example:dependency:1.0");
+		task.ProjectReferences = [projectA];
+
+		Assert.IsTrue (task.RunTask ());
+		Assert.IsEmpty (task.AndroidLibraries ?? []);
 	}
 
 	[TestMethod]
@@ -171,6 +197,7 @@ public class AndroidGradleTargetsTests : BaseTest
 		var projectReference = new TaskItem (Path.Combine (directory, "bindings.dll"));
 		projectReference.SetMetadata ("JavaArtifact", "example:dependency:1.0");
 		task.ProjectReferences = [projectReference];
+		reference.SetMetadata ("MSBuildSourceProjectFile", projectReference.ItemSpec);
 		string cache = Path.Combine (directory, "gradle.references.json");
 		task.ReferenceCacheFile = cache;
 
@@ -210,6 +237,8 @@ public class AndroidGradleTargetsTests : BaseTest
 		var secondBinding = new TaskItem (Path.Combine (directory, "second-bindings.dll"));
 		secondBinding.SetMetadata ("JavaArtifact", "example:second:2.0");
 		task.ProjectReferences = [firstBinding, secondBinding];
+		firstReference.SetMetadata ("MSBuildSourceProjectFile", firstBinding.ItemSpec);
+		secondReference.SetMetadata ("MSBuildSourceProjectFile", secondBinding.ItemSpec);
 
 		Assert.IsTrue (task.RunTask ());
 		Assert.AreEqual (existing, (task.ReplacedAndroidLibraries ?? []).Single ());
@@ -250,6 +279,7 @@ public class AndroidGradleTargetsTests : BaseTest
 		var reference = new TaskItem (Path.Combine (directory, "reference.jar"));
 		reference.SetMetadata ("_AndroidGradleDependencyArtifact", "example:dependency:1.0");
 		reference.SetMetadata ("_AndroidGradleUpstreamBindingVersion", "1.0");
+		reference.SetMetadata ("MSBuildSourceProjectFile", projectReference.ItemSpec);
 		task.ProjectReferenceLibraries = [reference];
 
 		Assert.IsTrue (task.RunTask ());
@@ -257,17 +287,19 @@ public class AndroidGradleTargetsTests : BaseTest
 	}
 
 	[TestMethod]
-	[DataRow ("Package")]
-	[DataRow ("Reference")]
-	public void GradlePreservesBindingFromMatchingExternalProvider (string providerType)
+	[DataRow ("Package", "false")]
+	[DataRow ("Reference", "false")]
+	[DataRow ("Package", "true")]
+	[DataRow ("Reference", "true")]
+	public void GradlePreservesBindingFromMatchingExternalProvider (string providerType, string existingBind)
 	{
-		string directory = Path.Combine (Root, "temp", $"{TestName}-{providerType}");
+		string directory = Path.Combine (Root, "temp", $"{TestName}-{providerType}-{existingBind}");
 		var (task, _, _) = CreateConsumptionTask (directory);
 		string existingJar = Path.Combine (directory, "existing.jar");
 		File.WriteAllBytes (existingJar, []);
 		var existing = new TaskItem (existingJar);
 		existing.SetMetadata ("JavaArtifact", "example:dependency:1.0");
-		existing.SetMetadata ("Bind", "false");
+		existing.SetMetadata ("Bind", existingBind);
 		existing.SetMetadata ("Pack", "false");
 		task.ExistingAndroidLibraries = [existing];
 		var bindingProvider = new TaskItem (Path.Combine (directory, "binding.dll"));
