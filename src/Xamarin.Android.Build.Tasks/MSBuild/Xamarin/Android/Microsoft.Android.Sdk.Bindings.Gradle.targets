@@ -249,7 +249,7 @@ in the project directory is an AndroidGradleProject by default.
       ValidateOnly="true"
       RequireValidResults="true"
       DesignTimeBuild="$(DesignTimeBuild)"
-      Condition=" '$(NoBuild)' == 'true' And '@(AndroidGradleProject->Count())' != '0' " />
+      Condition=" '$(NoBuild)' == 'true' And '$(DesignTimeBuild)' != 'true' And '@(AndroidGradleProject->Count())' != '0' " />
     <ResolveAndroidGradleOutputs
         Projects="@(AndroidGradleProject)"
         DesignTimeBuild="$(DesignTimeBuild)"
@@ -262,6 +262,7 @@ in the project directory is an AndroidGradleProject by default.
         TargetFramework="$(TargetFramework)"
         RuntimeIdentifier="$(RuntimeIdentifier)"
         ReferenceCacheFile="$(_AndroidGradleReferenceCacheFile)"
+        ReferenceOutputDirectory="$(TargetDir)"
         Condition=" '@(AndroidGradleProject->Count())' != '0' Or '@(_AndroidGradleProjectReferenceOutputs->Count())' != '0' Or '$(_AndroidGradleReferenceCacheFile)' != '' ">
       <Output TaskParameter="AndroidLibraries" ItemName="_AndroidGradleProjectLibraryOutputs" />
       <Output TaskParameter="ReplacedAndroidLibraries" ItemName="_AndroidGradleReplacedLibraries" />

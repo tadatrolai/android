@@ -1147,6 +1147,10 @@ To use a custom JDK path for a command line build, set the 'JavaSdkDirectory' MS
     <value>Gradle API dependency '{0}' is already bound by '{1}' (version '{2}'). Use the existing managed binding instead.</value>
     <comment>{0} - versioned Maven coordinate; {1} - existing item or NuGet package; {2} - existing version</comment>
   </data>
+  <data name="XAGRDL1005" xml:space="preserve">
+    <value>Gradle payload '{0}' requires conflicting binding ownership. Local binding is required for '{1}', but '{2}' supplies an external binding for the same file.</value>
+    <comment>{0} - payload file path; {1} - Maven artifact identities requiring local binding; {2} - external binding providers</comment>
+  </data>
   <data name="XAGRDLRefLibraryOutputs" xml:space="preserve">
     <value>Adding reference to Gradle output: '{0}'. The '%(CreateAndroidLibrary)' metadata can be set to 'false' to opt out of this behavior.</value>
     <comment>The following are literal names and should not be translated: Gradle, '%(CreateAndroidLibrary)', metadata, 'false'

@@ -14,8 +14,8 @@ namespace Microsoft.Android.Tasks;
 
 /// <summary>
 /// Reads %(OutputPath)net-android-gradle.results.json for each AndroidGradleProject and
-/// returns the recorded outputs. A results file that is invalid, has an unsupported
-/// schema version, or refers to a missing file is deleted, so the next build runs Gradle again.
+/// returns the recorded outputs. Validate-only builds delete invalid results outside design-time
+/// builds, so the next build runs Gradle again.
 /// </summary>
 [MSBuildMultiThreadableTask]
 public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
@@ -40,6 +40,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 	public string? TargetFramework { get; set; }
 	public string? RuntimeIdentifier { get; set; }
 	public string? ReferenceCacheFile { get; set; }
+	public string? ReferenceOutputDirectory { get; set; }
 	public bool ReadReferenceCache { get; set; }
 
 	[Output]
@@ -79,7 +80,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 					continue;
 				}
 				Log.LogDebugMessage ("Ignoring invalid or stale Gradle results '{0}'.", results);
-				if (ValidateOnly) {
+				if (ValidateOnly && !DesignTimeBuild) {
 					File.Delete (results);
 				}
 				continue;
@@ -94,7 +95,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 					}
 				} else if (RequireValidResults && !DesignTimeBuild) {
 					Log.LogCodedError ("XAGRDL1002", Properties.Resources.XAGRDL1002, manifest);
-				} else if (ValidateOnly) {
+				} else if (ValidateOnly && !DesignTimeBuild) {
 					Log.LogDebugMessage ("Ignoring invalid or stale Gradle dependency results '{0}'.", manifest);
 					File.Delete (manifest);
 				} else if (!DesignTimeBuild) {
@@ -116,7 +117,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				}
 			}
 		}
-		var upstreamBindings = new Dictionary<string, ExistingArtifact> (StringComparer.Ordinal);
+		var upstreamBindings = new Dictionary<string, UpstreamBinding> (StringComparer.Ordinal);
 		foreach (var item in ProjectReferenceLibraries ?? []) {
 			if (!Artifact.TryParse (item.GetMetadata ("_AndroidGradleDependencyArtifact"), allowClassifier: true, out var artifact)) {
 				continue;
@@ -131,7 +132,7 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				if (!upstreamBindings.TryGetValue (identity, out var previous) || CompareVersions (binding, previous.Artifact) < 0) {
 					string project = item.GetMetadata ("MSBuildSourceProjectFile");
 					string name = project.Length != 0 ? project : item.ItemSpec;
-					upstreamBindings [identity] = new (binding, name, null, binding, name, false, true, []);
+					upstreamBindings [identity] = new (binding, name);
 				}
 			}
 		}
@@ -150,19 +151,24 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 		void AddDependency (DependencyOutput dependency)
 		{
 			string identity = GetArtifactIdentity (dependency.Artifact);
+			var candidate = new DependencyCandidate (CanonicalPath (dependency.Path), dependency.Artifact,
+				dependency.Reference, dependency.SourceProjectFile);
 			if (dependencies.TryGetValue (identity, out var previous)) {
 				int order = CompareVersions (dependency.Artifact, previous.Artifact);
 				var selected = order > 0 || (order == 0 && (dependency.Reference != previous.Reference
 					? dependency.Reference : StringComparer.Ordinal.Compare (dependency.Path, previous.Path) < 0))
 					? dependency : previous;
-				dependencies [identity] = selected with { Bind = dependency.Bind || previous.Bind };
+				dependencies [identity] = selected with {
+					Bind = dependency.Bind || previous.Bind,
+					Candidates = previous.Candidates.Append (candidate).Distinct ().ToArray (),
+				};
 			} else {
-				dependencies.Add (identity, dependency);
+				dependencies.Add (identity, dependency with { Candidates = [candidate] });
 			}
 		}
 	}
 
-	void ResolveDependencies (IEnumerable<DependencyOutput> dependencies, Dictionary<string, ExistingArtifact> upstreamBindings,
+	void ResolveDependencies (IEnumerable<DependencyOutput> dependencies, Dictionary<string, UpstreamBinding> upstreamBindings,
 			Dictionary<string, ReferenceOutput> referenceOutputs, List<ITaskItem> libraries, List<ITaskItem> replaced)
 	{
 		var providers = GetExistingArtifacts ();
@@ -172,13 +178,17 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 			paths.TryAdd (CanonicalPath (item.ItemSpec), item);
 		}
 		var replacements = new Dictionary<ITaskItem, ITaskItem> ();
+		var resolved = new List<ResolvedDependency> ();
 		foreach (var dependency in dependencies) {
-			var artifact = dependency.Artifact;
-			string identity = GetArtifactIdentity (artifact);
-			string path = CanonicalPath (dependency.Path);
+			string identity = GetArtifactIdentity (dependency.Artifact);
+			providers.TryGetValue (identity, out var provider);
+			if (SelectCandidate (dependency, provider, pathComparer) is not { } candidate) {
+				continue;
+			}
+			var artifact = candidate.Artifact;
+			string path = CanonicalPath (candidate.Path);
 			bool bind = dependency.Bind;
 			ITaskItem? existing = null;
-			providers.TryGetValue (identity, out var provider);
 			if (provider?.Library is not null) {
 				if (CompareVersions (artifact, provider.Artifact) > 0) {
 					Log.LogCodedError ("XAGRDL1003", Properties.Resources.XAGRDL1003, identity, artifact.Version, provider.Artifact.Version, provider.Name);
@@ -191,8 +201,10 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				paths.TryGetValue (path, out existing);
 			}
 			string upstreamVersion = "";
+			string bindingName = "";
 			if (upstreamBindings.TryGetValue (identity, out var upstream)) {
 				upstreamVersion = upstream.Artifact.Version;
+				bindingName = upstream.Name;
 				if (CompareVersions (artifact, upstream.Artifact) > 0) {
 					Log.LogCodedError ("XAGRDL1003", Properties.Resources.XAGRDL1003, identity, artifact.Version, upstreamVersion, upstream.Name);
 					continue;
@@ -203,25 +215,35 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				}
 			}
 			if (provider is not null) {
-				if (provider.BindingArtifact is { } binding) {
-					if (CompareVersions (artifact, binding) > 0) {
-						Log.LogCodedError ("XAGRDL1003", Properties.Resources.XAGRDL1003, identity, artifact.Version, binding.Version, provider.BindingName);
+				Artifact? binding = provider.ExternalBindingArtifact ?? provider.LocalBindingArtifact;
+				if (binding is { } providerBinding) {
+					string providerBindingName = provider.ExternalBindingArtifact is not null
+						? provider.ExternalBindingName : provider.LocalBindingName;
+					var checkedArtifact = provider.Library is null && provider.PackagedArtifact is { } packagedArtifact
+						? packagedArtifact : artifact;
+					if (CompareVersions (checkedArtifact, providerBinding) > 0) {
+						Log.LogCodedError ("XAGRDL1003", Properties.Resources.XAGRDL1003, identity, checkedArtifact.Version, providerBinding.Version, providerBindingName);
 						continue;
 					}
 					if (bind) {
-						Log.LogCodedWarning ("XAGRDL1004", Properties.Resources.XAGRDL1004, dependency.Artifact.VersionedArtifactString, provider.BindingName, binding.Version);
+						Log.LogCodedWarning ("XAGRDL1004", Properties.Resources.XAGRDL1004, dependency.Artifact.VersionedArtifactString, providerBindingName, providerBinding.Version);
 					}
 					bind = false;
-					if (provider.HasExternalBinding &&
-							(upstreamVersion.Length == 0 || CompareVersions (new Artifact (artifact.GroupId, artifact.Id, upstreamVersion), binding) > 0)) {
-						upstreamVersion = binding.Version;
-					} else if (provider.HasLocalBinding && upstreamVersion.Length == 0 && (existing is null || !IsTrue (existing, "Bind"))) {
-						upstreamVersion = binding.Version;
+					if (provider.ExternalBindingArtifact is { } externalBinding) {
+						if (upstreamVersion.Length == 0 ||
+								CompareVersions (new Artifact (artifact.GroupId, artifact.Id, upstreamVersion), externalBinding) > 0) {
+							upstreamVersion = externalBinding.Version;
+							bindingName = provider.ExternalBindingName;
+						}
+					} else if (provider.LocalBindingArtifact is { } localBinding &&
+							(existing is null || !IsTrue (existing, "Bind")) &&
+							(upstreamVersion.Length == 0 ||
+								CompareVersions (new Artifact (artifact.GroupId, artifact.Id, upstreamVersion), localBinding) > 0)) {
+						upstreamVersion = localBinding.Version;
+						bindingName = provider.LocalBindingName;
 					}
 				}
-				bool matchingProjectReference = dependency.SourceProjectFile.Length != 0 &&
-					provider.ProjectReferenceOwners.Contains (dependency.SourceProjectFile, pathComparer);
-				if (!matchingProjectReference && (existing is null || dependency.Reference)) {
+				if (provider.HasPackagedPayload && provider.Library is null) {
 					continue;
 				}
 			}
@@ -237,21 +259,16 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 					}
 					libraries.Add (replacement);
 				}
-				if (bind) {
-					replacement.SetMetadata ("Bind", "true");
-				} else if (upstreamVersion.Length != 0) {
-					replacement.SetMetadata ("Bind", "false");
-				}
 				replacement.SetMetadata ("_AndroidGradleDependency", "Existing");
 				AddMetadataValue (replacement, "_AndroidGradleDependencyArtifacts", replacement.GetMetadata ("_AndroidGradleDependencyArtifact"));
 				AddMetadataValue (replacement, "_AndroidGradleDependencyArtifacts", artifact.VersionedArtifactString);
 				replacement.SetMetadata ("_AndroidGradleDependencyArtifact", artifact.VersionedArtifactString);
 				replacement.SetMetadata ("_AndroidGradleUpstreamBindingVersion", upstreamVersion);
-				AddReferenceOutput (replacement, identity, artifact, bind, upstreamVersion, referenceOutputs);
+				bool localBinding = bind || (upstreamVersion.Length == 0 && IsTrue (existing, "Bind"));
+				resolved.Add (new (replacement, identity, artifact, upstreamVersion, localBinding, bindingName));
 				continue;
 			}
 			var item = new TaskItem (path);
-			item.SetMetadata ("Bind", bind ? "true" : "false");
 			item.SetMetadata ("Pack", "false");
 			item.SetMetadata ("JavaArtifact", artifact.VersionedArtifactString);
 			item.SetMetadata ("JavaVersion", artifact.Version);
@@ -259,40 +276,119 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				item.SetMetadata ("JavaClassifier", classifier);
 			}
 			item.SetMetadata ("VerifyDependencies", "false");
-			item.SetMetadata ("_AndroidGradleDependency", dependency.Reference ? "ProjectReference" : "true");
+			item.SetMetadata ("_AndroidGradleDependency", candidate.IsProjectReference ? "ProjectReference" : "true");
 			item.SetMetadata ("_AndroidGradleDependencyArtifact", artifact.VersionedArtifactString);
 			item.SetMetadata ("_AndroidGradleDependencyArtifacts", artifact.VersionedArtifactString);
 			item.SetMetadata ("_AndroidGradleUpstreamBindingVersion", upstreamVersion);
 			paths.Add (path, item);
 			libraries.Add (item);
-			AddReferenceOutput (item, identity, artifact, bind, upstreamVersion, referenceOutputs);
+			resolved.Add (new (item, identity, artifact, upstreamVersion, bind, bindingName));
+		}
+
+		foreach (var group in resolved.GroupBy (r => CanonicalPath (r.Library.ItemSpec), pathComparer)) {
+			var dependenciesForPath = group.ToArray ();
+			var localBindings = dependenciesForPath.Where (r => r.LocalBinding).ToArray ();
+			var externalBindings = dependenciesForPath.Where (r => r.UpstreamBindingVersion.Length != 0).ToArray ();
+			bool bind = localBindings.Length != 0 && externalBindings.Length == 0;
+			string path = group.Key;
+			var library = libraries.FirstOrDefault (l => pathComparer.Equals (CanonicalPath (l.ItemSpec), path))
+				?? dependenciesForPath [0].Library;
+			library.SetMetadata ("Bind", bind ? "true" : "false");
+			string upstreamVersion = GetMinimumVersion (externalBindings.Select (r => r.UpstreamBindingVersion), dependenciesForPath [0].Artifact);
+			library.SetMetadata ("_AndroidGradleUpstreamBindingVersion", upstreamVersion);
+
+			if (localBindings.Length != 0 && externalBindings.Length != 0) {
+				Log.LogCodedError ("XAGRDL1005", Properties.Resources.XAGRDL1005,
+					library.ItemSpec,
+					string.Join (", ", localBindings.Select (r => GetArtifactIdentity (r.Artifact)).Distinct ()),
+					string.Join (", ", externalBindings.Select (r => r.BindingName).Where (n => n.Length != 0).Distinct ()));
+			}
+
+			foreach (var resolvedDependency in dependenciesForPath) {
+				string bindingVersion = bind ? resolvedDependency.Artifact.Version : resolvedDependency.UpstreamBindingVersion;
+				AddReferenceOutput (library, resolvedDependency.Identity, resolvedDependency.Artifact, bindingVersion, referenceOutputs);
+			}
 		}
 	}
 
-	void AddReferenceOutput (ITaskItem library, string identity, Artifact artifact, bool bind, string upstreamVersion,
+	DependencyCandidate? SelectCandidate (DependencyOutput dependency, ExistingArtifact? provider, StringComparer pathComparer)
+	{
+		string selectedPath = CanonicalPath (dependency.Path);
+		var selected = dependency.Candidates.FirstOrDefault (c =>
+			pathComparer.Equals (c.Path, selectedPath) &&
+			c.IsProjectReference == dependency.Reference &&
+			CompareVersions (c.Artifact, dependency.Artifact) == 0);
+		if (selected is null) {
+			return null;
+		}
+		if (provider is not { ProjectReferenceOnly: true } || provider.ProjectReferenceOwners.Length == 0) {
+			return selected;
+		}
+		bool hasOwnedReferencePayload = dependency.Candidates.Any (c =>
+			c.IsProjectReference && provider.ProjectReferenceOwners.Contains (c.SourceProjectFile, pathComparer));
+		if (!selected.IsProjectReference) {
+			return hasOwnedReferencePayload || provider.Library is not null ? selected : null;
+		}
+		if (provider.ProjectReferenceOwners.Contains (selected.SourceProjectFile, pathComparer)) {
+			return selected;
+		}
+
+		var candidates = dependency.Candidates.Where (c => CompareVersions (c.Artifact, selected.Artifact) == 0).ToArray ();
+		var eligibleReference = candidates
+			.Where (c => c.IsProjectReference && provider.ProjectReferenceOwners.Contains (c.SourceProjectFile, pathComparer))
+			.OrderBy (c => c.Path, pathComparer)
+			.FirstOrDefault ();
+		if (eligibleReference is not null) {
+			return eligibleReference;
+		}
+		var localPayload = candidates.Where (c => !c.IsProjectReference).OrderBy (c => c.Path, pathComparer).FirstOrDefault ();
+		if (localPayload is not null && hasOwnedReferencePayload) {
+			return localPayload;
+		}
+		return provider.Library is null ? null : selected;
+	}
+
+	string GetMinimumVersion (IEnumerable<string> versions, Artifact artifact)
+	{
+		string minimum = "";
+		foreach (string version in versions) {
+			if (minimum.Length == 0 || CompareVersions (new Artifact (artifact.GroupId, artifact.Id, version),
+					new Artifact (artifact.GroupId, artifact.Id, minimum)) < 0) {
+				minimum = version;
+			}
+		}
+		return minimum;
+	}
+
+	void AddReferenceOutput (ITaskItem library, string identity, Artifact artifact, string bindingVersion,
 			Dictionary<string, ReferenceOutput> referenceOutputs)
 	{
 		if (!string.Equals (library.GetMetadata ("Pack"), "false", StringComparison.OrdinalIgnoreCase)) {
 			return;
 		}
-		string bindingVersion = IsTrue (library, "Bind") ? artifact.Version : upstreamVersion;
-		referenceOutputs [identity] = new (CanonicalPath (library.ItemSpec), artifact.VersionedArtifactString, bindingVersion);
+		string copiedPath = "";
+		if (Path.GetExtension (library.ItemSpec).Equals (".aar", StringComparison.OrdinalIgnoreCase) &&
+				!string.IsNullOrWhiteSpace (ReferenceOutputDirectory)) {
+			copiedPath = CanonicalPath (Path.Combine (ReferenceOutputDirectory, Path.GetFileName (library.ItemSpec)));
+		}
+		referenceOutputs [identity] = new (CanonicalPath (library.ItemSpec), artifact.VersionedArtifactString, bindingVersion, copiedPath);
 	}
 
 	Dictionary<string, ExistingArtifact> GetExistingArtifacts ()
 	{
 		var existing = new Dictionary<string, ExistingArtifact> (StringComparer.Ordinal);
 		foreach (var item in ExistingAndroidLibraries ?? []) {
-			Add (item, item, IsTrue (item, "Bind"), item.GetMetadata ("NuGetPackageId").Length != 0, projectReference: false);
+			bool packagePayload = item.GetMetadata ("NuGetPackageId").Length != 0;
+			Add (item, item, IsTrue (item, "Bind"), packagePayload, projectReference: false, packagePayload);
 		}
 		foreach (var item in ProjectReferences ?? []) {
-			Add (item, null, localBinding: false, externalBinding: true, projectReference: true);
+			Add (item, null, localBinding: false, externalBinding: true, projectReference: true, packagePayload: false);
 		}
 		foreach (var item in References ?? []) {
-			Add (item, null, localBinding: false, externalBinding: true, projectReference: false);
+			Add (item, null, localBinding: false, externalBinding: true, projectReference: false, packagePayload: false);
 		}
 		foreach (var item in PackageReferences ?? []) {
-			Add (item, null, localBinding: false, externalBinding: true, projectReference: false);
+			Add (item, null, localBinding: false, externalBinding: true, projectReference: false, packagePayload: true);
 		}
 		if (ProjectAssetsFile is { Length: > 0 } assetsFile && TargetFramework is { Length: > 0 } framework) {
 			string assets = TaskEnvironment.GetAbsolutePath (assetsFile);
@@ -302,19 +398,21 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 						continue;
 					}
 					foreach (var artifact in finder.GetArtifactsInNugetPackage (name, version, Log)) {
-						Register (new (artifact, name, null, artifact, name, false, true, []));
+						Register (new (artifact, name, null, null, "", artifact, name, [], false, true, artifact));
 					}
 				}
 			}
 		}
 		return existing;
 
-		void Add (ITaskItem item, ITaskItem? library, bool localBinding, bool externalBinding, bool projectReference)
+		void Add (ITaskItem item, ITaskItem? library, bool localBinding, bool externalBinding, bool projectReference, bool packagePayload)
 		{
 			foreach (var artifact in GetArtifacts (item)) {
 				Register (new (artifact, item.ItemSpec, library,
-					localBinding || externalBinding ? artifact : null, item.ItemSpec, localBinding, externalBinding,
-					projectReference ? [CanonicalPath (item.ItemSpec)] : []));
+					localBinding ? artifact : null, localBinding ? item.ItemSpec : "",
+					externalBinding ? artifact : null, externalBinding ? item.ItemSpec : "",
+					projectReference ? [CanonicalPath (item.ItemSpec)] : [],
+					projectReference, packagePayload, packagePayload ? artifact : null));
 			}
 		}
 
@@ -332,26 +430,42 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 				selected = candidate;
 			} else if (candidateHasLibrary && previousHasLibrary) {
 				int comparison = CompareVersions (candidate.Artifact, previous.Artifact);
-				if (comparison > 0 || (comparison == 0 && candidate.BindingArtifact is not null && previous.BindingArtifact is null)) {
+				if (comparison > 0 || (comparison == 0 &&
+						(candidate.ExternalBindingArtifact is not null && previous.ExternalBindingArtifact is null ||
+						 candidate.LocalBindingArtifact is not null && previous.LocalBindingArtifact is null))) {
 					selected = candidate;
 				}
 			}
-			Artifact? binding = previous.BindingArtifact;
-			string bindingName = previous.BindingName;
-			if (candidate.BindingArtifact is { } candidateBinding &&
-					(binding is null || CompareVersions (candidateBinding, binding) < 0)) {
-				binding = candidateBinding;
-				bindingName = candidate.BindingName;
-			}
+			SelectMinimum (previous.LocalBindingArtifact, previous.LocalBindingName,
+				candidate.LocalBindingArtifact, candidate.LocalBindingName, out var localBinding, out string localBindingName);
+			SelectMinimum (previous.ExternalBindingArtifact, previous.ExternalBindingName,
+				candidate.ExternalBindingArtifact, candidate.ExternalBindingName, out var externalBinding, out string externalBindingName);
+			SelectMinimum (previous.PackagedArtifact, previous.Name,
+				candidate.PackagedArtifact, candidate.Name, out var packagedArtifact, out _);
 			string [] projectReferenceOwners = previous.ProjectReferenceOwners.Concat (candidate.ProjectReferenceOwners)
 				.Distinct (OperatingSystem.IsWindows () ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray ();
 			existing [identity] = selected with {
-				BindingArtifact = binding,
-				BindingName = bindingName,
-				HasLocalBinding = previous.HasLocalBinding || candidate.HasLocalBinding,
-				HasExternalBinding = previous.HasExternalBinding || candidate.HasExternalBinding,
+				LocalBindingArtifact = localBinding,
+				LocalBindingName = localBindingName,
+				ExternalBindingArtifact = externalBinding,
+				ExternalBindingName = externalBindingName,
 				ProjectReferenceOwners = projectReferenceOwners,
+				ProjectReferenceOnly = previous.ProjectReferenceOnly && candidate.ProjectReferenceOnly,
+				HasPackagedPayload = previous.HasPackagedPayload || candidate.HasPackagedPayload,
+				PackagedArtifact = packagedArtifact,
 			};
+		}
+
+		static void SelectMinimum (Artifact? current, string currentName, Artifact? candidate, string candidateName,
+				out Artifact? selected, out string selectedName)
+		{
+			selected = current;
+			selectedName = currentName;
+			if (candidate is { } candidateArtifact &&
+					(current is not { } currentArtifact || CompareVersions (candidateArtifact, currentArtifact) < 0)) {
+				selected = candidateArtifact;
+				selectedName = candidateName;
+			}
 		}
 	}
 
@@ -381,17 +495,64 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 	}
 	string CanonicalPath (string path) => TaskEnvironment.GetAbsolutePath (path).GetCanonicalForm ().Value;
 
-	record DependencyOutput (string Path, Artifact Artifact, bool Bind, bool Reference = false, string SourceProjectFile = "");
-	record ExistingArtifact (Artifact Artifact, string Name, ITaskItem? Library, Artifact? BindingArtifact, string BindingName,
-		bool HasLocalBinding, bool HasExternalBinding, string [] ProjectReferenceOwners);
-	record ReferenceOutput (string Path, string Artifact, string BindingVersion);
+	record DependencyOutput (string Path, Artifact Artifact, bool Bind, bool Reference = false, string SourceProjectFile = "")
+	{
+		public DependencyCandidate [] Candidates { get; init; } = [];
+	}
+	record DependencyCandidate (string Path, Artifact Artifact, bool IsProjectReference, string SourceProjectFile);
+	record ResolvedDependency (ITaskItem Library, string Identity, Artifact Artifact, string UpstreamBindingVersion,
+		bool LocalBinding, string BindingName);
+	record UpstreamBinding (Artifact Artifact, string Name);
+	record ExistingArtifact (Artifact Artifact, string Name, ITaskItem? Library, Artifact? LocalBindingArtifact, string LocalBindingName,
+		Artifact? ExternalBindingArtifact, string ExternalBindingName, string [] ProjectReferenceOwners, bool ProjectReferenceOnly,
+		bool HasPackagedPayload, Artifact? PackagedArtifact);
+	record ReferenceOutput (string Path, string Artifact, string BindingVersion, string? CopiedPath = null, bool IsAarCopyOnly = false);
 
 	void WriteReferenceOutputs (string cacheFile, IEnumerable<ReferenceOutput> outputs)
 	{
 		var path = TaskEnvironment.GetAbsolutePath (cacheFile).GetCanonicalForm ();
 		var array = outputs.ToArray ();
+		var activeAarCopies = array.Select (o => o.CopiedPath)
+			.OfType<string> ()
+			.Where (p => p.Length > 0)
+			.ToHashSet (OperatingSystem.IsWindows () ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		// Old AAR copies can remain beside the target assembly after the selected version changes.
+		var staleAarCopies = ReadPreviousAarCopies (path.Value)
+			.Where (p => !activeAarCopies.Contains (p) && File.Exists (TaskEnvironment.GetAbsolutePath (p)))
+			.Select (p => new ReferenceOutput (p, "", "", IsAarCopyOnly: true));
+		array = array.Concat (staleAarCopies).Distinct ().ToArray ();
 		Files.CopyIfStringChanged (JsonSerializer.Serialize (array), path);
-		ReferenceOutputs = array.Select (CreateReferenceItem).ToArray ();
+		ReferenceOutputs = array.SelectMany (CreateReferenceItems).ToArray ();
+	}
+
+	IEnumerable<string> ReadPreviousAarCopies (string cacheFile)
+	{
+		string absoluteCacheFile = TaskEnvironment.GetAbsolutePath (cacheFile);
+		if (!File.Exists (absoluteCacheFile)) {
+			return [];
+		}
+		try {
+			var outputs = JsonSerializer.Deserialize<ReferenceOutput []> (File.ReadAllBytes (absoluteCacheFile));
+			if (outputs is null) {
+				return [];
+			}
+			return outputs
+				.SelectMany (o => {
+					if (o is null) {
+						return Enumerable.Empty<string> ();
+					}
+					if (o.IsAarCopyOnly) {
+						return new [] { o.Path };
+					}
+					return o.CopiedPath is { Length: > 0 } copiedPath ? new [] { copiedPath } : Enumerable.Empty<string> ();
+				})
+				.Where (p => Path.IsPathFullyQualified (p) && Path.GetExtension (p).Equals (".aar", StringComparison.OrdinalIgnoreCase))
+				.Distinct (OperatingSystem.IsWindows () ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+				.ToArray ();
+		} catch (JsonException) {
+			Log.LogDebugMessage ("Ignoring invalid previous Gradle reference results '{0}' when preserving copied AAR paths.", cacheFile);
+			return [];
+		}
 	}
 
 	bool ReadReferenceOutputs ()
@@ -405,11 +566,8 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 		}
 		try {
 			var outputs = JsonSerializer.Deserialize<ReferenceOutput []> (File.ReadAllBytes (path));
-			if (outputs is not null && outputs.All (o => o is not null && o.Path is { Length: > 0 } outputPath &&
-					o.Artifact is { Length: > 0 } artifact && o.BindingVersion is not null &&
-					Path.IsPathFullyQualified (outputPath) && File.Exists (TaskEnvironment.GetAbsolutePath (outputPath)) &&
-					Artifact.TryParse (artifact, allowClassifier: true, out _))) {
-				ReferenceOutputs = outputs.OfType<ReferenceOutput> ().Select (CreateReferenceItem).ToArray ();
+			if (outputs is not null && outputs.All (IsValidReferenceOutput)) {
+				ReferenceOutputs = outputs.OfType<ReferenceOutput> ().SelectMany (CreateReferenceItems).ToArray ();
 				return true;
 			}
 		} catch (JsonException) {
@@ -433,6 +591,33 @@ public class ResolveAndroidGradleOutputs : MultithreadedAndroidTask
 		item.SetMetadata ("_AndroidGradleDependencyArtifact", output.Artifact);
 		item.SetMetadata ("_AndroidGradleUpstreamBindingVersion", output.BindingVersion);
 		return item;
+	}
+
+	static ITaskItem [] CreateReferenceItems (ReferenceOutput output)
+	{
+		if (output.IsAarCopyOnly) {
+			return [new TaskItem (output.Path)];
+		}
+		var items = new List<ITaskItem> { CreateReferenceItem (output) };
+		if (output.CopiedPath is { Length: > 0 } copiedPath) {
+			items.Add (new TaskItem (copiedPath));
+		}
+		return items.ToArray ();
+	}
+
+	bool IsValidReferenceOutput (ReferenceOutput output)
+	{
+		if (output is null || output.Path is not { Length: > 0 } outputPath || !Path.IsPathFullyQualified (outputPath)) {
+			return false;
+		}
+		if (output.IsAarCopyOnly) {
+			return Path.GetExtension (outputPath).Equals (".aar", StringComparison.OrdinalIgnoreCase);
+		}
+		return output.Artifact is { Length: > 0 } artifact && output.BindingVersion is not null &&
+			File.Exists (TaskEnvironment.GetAbsolutePath (outputPath)) &&
+			Artifact.TryParse (artifact, allowClassifier: true, out _) &&
+			(output.CopiedPath is not { Length: > 0 } copiedPath ||
+				Path.IsPathFullyQualified (copiedPath) && Path.GetExtension (copiedPath).Equals (".aar", StringComparison.OrdinalIgnoreCase));
 	}
 
 	List<DependencyOutput>? ReadDependencies (string manifest)

@@ -1789,6 +1789,15 @@ namespace Xamarin.Android.Tasks.Properties {
                 return ResourceManager.GetString("XAGRDL1004", resourceCulture);
             }
         }
+
+        /// <summary>
+        ///   Looks up a localized string similar to Gradle payload &apos;{0}&apos; requires conflicting binding ownership. Local binding is required for &apos;{1}&apos;, but &apos;{2}&apos; supplies an external binding for the same file..
+        /// </summary>
+        public static string XAGRDL1005 {
+            get {
+                return ResourceManager.GetString("XAGRDL1005", resourceCulture);
+            }
+        }
         
         /// <summary>
         ///   Looks up a localized string similar to Adding reference to Gradle output: &apos;{0}&apos;. The &apos;%(CreateAndroidLibrary)&apos; metadata can be set to &apos;false&apos; to opt out of this behavior..
